@@ -4,6 +4,9 @@ POST /test    runs a pattern against a text and returns every match with
               its index and capture groups.
 POST /explain breaks a pattern down token by token into plain meanings
               (hand-written parser for the common constructs).
+POST /replace substitutes every match (backreferences supported) and
+              reports how many replacements were made.
+POST /split   splits a text on every match of a pattern.
 
 No LLM, no API key — fully deterministic. Built with FastAPI; runtime
 dependencies are only fastapi + uvicorn.
@@ -72,6 +75,31 @@ class TestResponse(BaseModel):
 
 class ExplainRequest(BaseModel):
     pattern: str = Field(..., min_length=1)
+
+
+class ReplaceRequest(BaseModel):
+    pattern: str = Field(..., min_length=1)
+    replacement: str
+    text: str
+    flags: Optional[str] = None
+    count: int = 0  # 0 = replace all
+
+
+class ReplaceResponse(BaseModel):
+    result: str
+    replacements: int
+
+
+class SplitRequest(BaseModel):
+    pattern: str = Field(..., min_length=1)
+    text: str
+    flags: Optional[str] = None
+    maxsplit: int = 0  # 0 = no limit
+
+
+class SplitResponse(BaseModel):
+    parts: List[str]
+    count: int
 
 
 class PartItem(BaseModel):
@@ -333,6 +361,20 @@ def explain_pattern(pattern: str):
     return parts, note
 
 
+# ---------------------------------------------------------------- shared compile
+def compile_pattern(pattern: str, flags: Optional[str]):
+    """Returns (compiled, error_response). Exactly one of them is None."""
+    if len(pattern) > MAX_PATTERN_CHARS:
+        return None, error_response(400, f"Pattern too long (max {MAX_PATTERN_CHARS} characters)")
+    flag_value, flag_error = compile_flags(flags)
+    if flag_error:
+        return None, error_response(400, flag_error)
+    try:
+        return re.compile(pattern, flag_value), None
+    except re.error as exc:
+        return None, error_response(400, f"Invalid regular expression: {exc}")
+
+
 # ---------------------------------------------------------------- routes
 @app.get("/")
 def root():
@@ -344,6 +386,8 @@ def root():
             "GET /health": "Health check",
             "POST /test": "Run a pattern against text {pattern, text, flags?}",
             "POST /explain": "Explain a pattern token by token {pattern}",
+            "POST /replace": "Replace matches {pattern, replacement, text, flags?, count?}",
+            "POST /split": "Split text on a pattern {pattern, text, flags?, maxsplit?}",
         },
     }
 
@@ -389,3 +433,41 @@ def explain_regex(payload: ExplainRequest):
         return error_response(400, f"Invalid regular expression: {exc}")
     parts, note = explain_pattern(payload.pattern)
     return ExplainResponse(parts=parts, note=note)
+
+
+@app.post("/replace")
+def replace_regex(payload: ReplaceRequest):
+    if len(payload.text) > MAX_TEXT_CHARS:
+        return error_response(400, f"Text too long (max {MAX_TEXT_CHARS} characters)")
+    if payload.count < 0:
+        return error_response(400, "count must be >= 0 (0 replaces all matches)")
+    compiled, err = compile_pattern(payload.pattern, payload.flags)
+    if err is not None:
+        return err
+    try:
+        result, n = compiled.subn(payload.replacement, payload.text, count=payload.count)
+    except re.error as exc:
+        return error_response(400, f"Invalid replacement: {exc}")
+    except Exception as exc:  # defensive: pathological patterns
+        return error_response(400, f"Could not evaluate pattern: {exc}")
+    return ReplaceResponse(result=result, replacements=n)
+
+
+@app.post("/split")
+def split_regex(payload: SplitRequest):
+    if len(payload.text) > MAX_TEXT_CHARS:
+        return error_response(400, f"Text too long (max {MAX_TEXT_CHARS} characters)")
+    if payload.maxsplit < 0:
+        return error_response(400, "maxsplit must be >= 0 (0 means no limit)")
+    compiled, err = compile_pattern(payload.pattern, payload.flags)
+    if err is not None:
+        return err
+    try:
+        parts = compiled.split(payload.text, maxsplit=payload.maxsplit)
+    except Exception as exc:  # defensive: pathological patterns
+        return error_response(400, f"Could not evaluate pattern: {exc}")
+    # re.split interleaves capture groups; keep only the text pieces.
+    if compiled.groups:
+        step = compiled.groups + 1
+        parts = parts[::step]
+    return SplitResponse(parts=parts, count=len(parts))
